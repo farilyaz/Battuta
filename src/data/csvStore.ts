@@ -5,6 +5,18 @@ import { stringify } from "csv-stringify/sync";
 
 export type CsvRecord = Record<string, string>;
 
+const dangerousCsvPrefix = /^[=+\-@\t\r]/;
+
+export function sanitizeCsvValue(value: string): string {
+  return dangerousCsvPrefix.test(value) ? `'${value}` : value;
+}
+
+export function sanitizeCsvRow<T extends CsvRecord>(row: T): T {
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [key, sanitizeCsvValue(value)])
+  ) as T;
+}
+
 export function ensureDataDir(dataDir: string): void {
   fs.mkdirSync(dataDir, { recursive: true });
 }
@@ -38,7 +50,7 @@ export function writeCsv<T extends CsvRecord>(
   rows: T[],
   headers: readonly string[]
 ): void {
-  const output = stringify(rows, {
+  const output = stringify(rows.map(sanitizeCsvRow), {
     header: true,
     columns: headers
   });
