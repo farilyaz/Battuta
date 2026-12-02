@@ -6,3 +6,5 @@ data/*.csv
 data/*.jsonl
 data/*.log
 coverage/
+data/catalog/
+data/downloads/
