@@ -1,69 +1,30 @@
 # Battuta
 
-Battuta is a local CLI lead research ecosystem for Nap. It finds Indian companies with likely tech teams, enriches them from public web data, and drafts short personalized outreach emails for manual sending.
-
-Battuta is intentionally not an email sender. It stores CSV files locally so every prospect, source, contact, and draft can be reviewed by a human.
+Battuta is an open-source command-line search engine for finding and downloading public datasets for machine learning. It searches the Hugging Face Hub and saves the original data files locally.
 
 ## Install
 
-```bash
-npm install
+Requires Node.js 22 or newer.
+
+```sh
+npm ci
 npm run build
 ```
 
-For local development:
+## Find and download a dataset
 
-```bash
-npm run dev -- --help
+```sh
+node dist/index.js search iris --license cc0-1.0
+node dist/index.js inspect scikit-learn/iris
+node dist/index.js download scikit-learn/iris Iris.csv -o data/downloads/iris.csv
 ```
 
-To use AI enrichment and drafting, copy `.env.example` to `.env` and set:
+Search returns dataset IDs, source URLs, reported licenses, and commit revisions. Inspect lists files with common tabular, text, image, and audio extensions. Pass `--revision <sha>` to inspect or download the version returned by search. The download prints a JSON record containing the source URL, commit, license, byte count, and SHA-256 hash. The destination must be new. Files are saved in their original format.
 
-```bash
-OPENAI_API_KEY=...
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_MODEL=gpt-4.1-mini
-```
+License metadata comes from the publisher. Check the dataset card and license terms for your intended training use.
 
-Any OpenAI-compatible `/chat/completions` endpoint can be used.
+## Refresh and cleanup
 
-## Commands
+Run the same search again to replace its local catalog snapshot, dropping entries that are no longer returned. Snapshots are keyed by query, limit, and license filter. A failed refresh leaves the last successful snapshot available through `--cached`. Downloads are separate from search snapshots and can be removed independently.
 
-Find 10 new Indian prospects and append them to `data/prospects.csv`:
-
-```bash
-npm run dev -- prospects --count 10
-```
-
-Discovery uses live public search where available and then fills gaps from a built-in India seed list. Existing CSV rows are preserved, and duplicate domains/company names are skipped so repeated runs keep adding new companies.
-
-Research prospects and append findings to `data/research.csv`:
-
-```bash
-npm run dev -- enrich --limit 10
-```
-
-Draft a manual outreach email for a company:
-
-```bash
-npm run dev -- draft --company example.com
-```
-
-Inspect without writing:
-
-```bash
-npm run dev -- prospects --count 10 --dry-run
-npm run dev -- enrich --limit 3 --dry-run
-```
-
-## Data Boundary
-
-Battuta uses public web pages only. It may collect public company emails, public business phone numbers, contact forms, public founder/team profile URLs, and emails published on public personal or company sites. It does not bypass login walls, guess private emails, automate email sending, or evade access controls.
-
-## CSV Files
-
-- `data/prospects.csv`: company list, dedupe keys, source evidence, and score.
-- `data/research.csv`: business summary, inferred pain points, evidence URLs, public contacts, and team/profile signals.
-- `data/drafts.csv`: subject/body drafts for manual outreach.
-
-The CSV files are ignored by git by default.
+The CLI queries the [Hugging Face Hub API](https://huggingface.co/docs/hub/api) on demand. Search covers public, ungated results from that catalog, with up to 100 candidates per query. Downloads default to a 1 GiB cap, configurable with `--max-bytes`.
