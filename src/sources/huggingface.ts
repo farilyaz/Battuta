@@ -42,7 +42,7 @@ export async function* huggingface(spec: string, wantMedia = false): AsyncGenera
         const fields = media ? Object.fromEntries(Object.entries(row).filter(([name]) => name !== media.key)) : row;
         const key = `${split.config}/${split.split}/${row_idx}`;
         yield { fields, ...(media ? { mediaUrl: media.url } : {}), source: `https://huggingface.co/datasets/${id}#${key}`, license, attribution: id,
-          group: `${id}/${key}`, explicit: true };
+          group: `${id}/${key}`, explicit: true, whole: true };
       }
     }
   }

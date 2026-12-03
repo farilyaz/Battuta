@@ -14,7 +14,7 @@ import { findMedia } from "../src/sources/huggingface.js";
 import { classifyLicense, licenseAllowed } from "../src/license.js";
 import { parseLinguaLibre } from "../src/sources/commons.js";
 import { ccLabel, extractRecords, pageText } from "../src/sources/web.js";
-import { cleanExtract } from "../src/sources/wikipedia.js";
+import { cleanExtract } from "../src/sources/wiki.js";
 
 test("licenses are never assumed usable", () => {
   expect(["CC BY 4.0", "CC0", "Public domain", "mit", "cc-by-4.0"].map(classifyLicense)).toEqual(Array(5).fill("permissive"));

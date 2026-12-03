@@ -21,10 +21,10 @@ export class RateLimited extends Error {
 }
 const blockedUntil = new Map<string, number>();
 
-type FetchOptions = { timeout?: number; redirect?: RequestRedirect; delay?: number };
+type FetchOptions = { timeout?: number; redirect?: "follow" | "manual"; delay?: number; headers?: Record<string, string> };
 
 /** Paced GET that retries rate limits and server errors. Returns any final non-5xx response. */
-export async function get(url: URL | string, { timeout = 30_000, redirect = "follow", delay = hostDelay }: FetchOptions = {}) {
+export async function get(url: URL | string, { timeout = 30_000, redirect = "follow", delay = hostDelay, headers }: FetchOptions = {}) {
   const target = new URL(url);
   if (!/^https?:$/.test(target.protocol)) throw new Error(`Unsupported URL: ${target.href}`);
   const blocked = (blockedUntil.get(target.host) ?? 0) - Date.now();
@@ -34,7 +34,7 @@ export async function get(url: URL | string, { timeout = 30_000, redirect = "fol
     let response: Response;
     try {
       response = await fetch(target, {
-        redirect, signal: AbortSignal.timeout(timeout), headers: { "user-agent": userAgent },
+        redirect, signal: AbortSignal.timeout(timeout), headers: { "user-agent": userAgent, ...headers },
       });
     } catch (error) {
       if (attempt >= 2) {
@@ -44,23 +44,25 @@ export async function get(url: URL | string, { timeout = 30_000, redirect = "fol
       continue;
     }
     const after = response.headers.get("retry-after");
-    const wait = after === null ? 0 : /^\d+$/.test(after) ? Number(after) * 1000 : Math.max(0, Date.parse(after) - Date.now()) || 0;
-    if ((response.status === 429 || response.status === 503) && wait > 60_000) {
+    const exhausted = response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0";
+    const reset = exhausted ? Number(response.headers.get("x-ratelimit-reset")) * 1000 - Date.now() : 0;
+    const wait = exhausted ? Math.max(1000, reset || 0) : after === null ? 0 : /^\d+$/.test(after) ? Number(after) * 1000 : Math.max(0, Date.parse(after) - Date.now()) || 0;
+    if ((exhausted || response.status === 429 || response.status === 503) && wait > 60_000) {
       await response.body?.cancel();
       blockedUntil.set(target.host, Date.now() + wait);
       throw new RateLimited(target.host, Math.ceil(wait / 1000));
     }
-    if ((response.status !== 429 && response.status < 500) || attempt >= 3) return response;
+    if ((!exhausted && response.status !== 429 && response.status < 500) || attempt >= 3) return response;
     await response.body?.cancel();
     if (wait > 5000) console.error(`${target.host} asked for a ${Math.ceil(wait / 1000)}s pause; waiting.`);
     await sleep(wait || 1000 * 2 ** attempt);
   }
 }
 
-export async function getJson(url: URL | string): Promise<unknown> {
-  const response = await get(url);
+export async function getJson(url: URL | string, options?: FetchOptions): Promise<unknown> {
+  const response = await get(url, options);
   if (!response.ok) {
-    const detail = /"error":\s*"([^"]{1,200})/.exec(await response.text().catch(() => ""))?.[1];
+    const detail = /"(?:error|message|detail|error_message)":\s*"([^"]{1,200})/.exec(await response.text().catch(() => ""))?.[1];
     throw new Error(`HTTP ${response.status} from ${new URL(url).host}${detail ? `: ${detail}` : ""}`);
   }
   return response.json();

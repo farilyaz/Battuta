@@ -12,10 +12,12 @@ const pageSchema = z.object({
   })) }),
 });
 
-export async function* wikipedia({ query, lang }: SourceOptions): AsyncGenerator<Candidate> {
-  if (!/^[a-z]{2,3}(-[a-z]+)*$/.test(lang)) throw new Error("Wikipedia needs a language code such as en or hi.");
+/** Articles from any Wikimedia text project. */
+export async function* wiki(project: string, { query, variant, lang: preferred }: SourceOptions): AsyncGenerator<Candidate> {
+  const lang = variant ?? preferred ?? "en";
+  if (!/^[a-z]{2,3}(-[a-z]+)*$/.test(lang)) throw new Error("Wikimedia text sources need a language code such as en or hi.");
   const api = (params: Record<string, string>) => getJson(
-    `https://${lang}.wikipedia.org/w/api.php?${new URLSearchParams({ action: "query", format: "json", formatversion: "2", ...params })}`);
+    `https://${lang}.${project}.org/w/api.php?${new URLSearchParams({ action: "query", format: "json", formatversion: "2", ...params })}`);
   let offset: number | undefined = 0;
   while (offset !== undefined) {
     const result: z.infer<typeof searchSchema> = searchSchema.parse(await api({
@@ -25,12 +27,12 @@ export async function* wikipedia({ query, lang }: SourceOptions): AsyncGenerator
         pageids: String(hit.pageid), prop: "extracts|info", explaintext: "1", exlimit: "1", inprop: "url",
       })).query.pages;
       if (!page?.extract) continue;
-      const url = page.canonicalurl ?? `https://${lang}.wikipedia.org/?curid=${hit.pageid}`;
+      const url = page.canonicalurl ?? `https://${lang}.${project}.org/?curid=${hit.pageid}`;
       yield {
         fields: { title: page.title, text: cleanExtract(page.extract) },
-        source: page.lastrevid ? `https://${lang}.wikipedia.org/w/index.php?oldid=${page.lastrevid}` : url,
+        source: page.lastrevid ? `https://${lang}.${project}.org/w/index.php?oldid=${page.lastrevid}` : url,
         license: "CC BY-SA 4.0",
-        attribution: "Wikipedia contributors",
+        attribution: `${project[0].toUpperCase()}${project.slice(1)} contributors`,
         group: url,
       };
     }

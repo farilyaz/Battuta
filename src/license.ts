@@ -6,8 +6,8 @@ export function classifyLicense(label: string | null): "permissive" | "sharealik
   const text = (label ?? "").toLowerCase().replace(/[\s_]+/g, "-");
   if (!text) return "unknown";
   if (/(^|-)(nc|nd)(-|$)|noncommercial|no-?deriv/.test(text)) return "restricted";
-  if (/^cc-by-sa(-|$)|^(gfdl|gpl|lgpl|agpl|odbl)/.test(text)) return "sharealike";
-  if (/^(cc0|pd|pdm)(-|$)|^public-domain|^cc-by(-\d|$)|^(mit|apache|bsd|unlicense|odc-by|pddl)(-|$)/.test(text)) return "permissive";
+  if (/^cc-by-sa(-|$)|^(gfdl|gpl|lgpl|agpl|odbl|mpl|epl)/.test(text)) return "sharealike";
+  if (/^(cc0|pd|pdm)(-|$)|^public-domain|^cc-by(-\d|$)|^(mit|apache|bsd|isc|zlib|0bsd|unlicense|odc-by|pddl)(-|$)/.test(text)) return "permissive";
   return "unknown";
 }
 

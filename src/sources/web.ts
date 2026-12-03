@@ -62,6 +62,14 @@ export function pageText($: CheerioAPI): string {
   return tidy(body.text());
 }
 
+/** Plain text of an HTML fragment, keeping line breaks in code. */
+export function htmlText(html: string): string {
+  const $ = load(html);
+  $("br").replaceWith("\n");
+  $("p, li, pre, blockquote, h1, h2, h3").append("\n");
+  return $("body").text().replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /** Extracts one record per `item` match. Selectors take an optional "@attribute" suffix. */
 export function extractRecords($: CheerioAPI, url: string, { item, select }: Pick<WebOptions, "item" | "select">) {
   return $(item ?? "html").toArray().flatMap(element => {
@@ -105,7 +113,7 @@ export async function* web({ start, maxPages, follow, item, select }: WebOptions
     for (const [index, fields] of records.entries()) {
       yield { fields, source: url, license: ccLabel(license), attribution: new URL(url).host,
         // Items in a list are independent records; chunks of one page are not.
-        group: item ? `${url}#${index}` : url, explicit: true };
+        group: item ? `${url}#${index}` : url, explicit: true, whole: Object.keys(select).length > 0 };
     }
   }
 }

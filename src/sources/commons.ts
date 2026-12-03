@@ -65,7 +65,8 @@ export async function* commons(type: "audio" | "image", { query }: SourceOptions
   }
 }
 
-export async function* linguaLibre({ query, lang }: SourceOptions): AsyncGenerator<Candidate> {
+export async function* linguaLibre({ query, variant, lang: preferred }: SourceOptions): AsyncGenerator<Candidate> {
+  const lang = variant ?? preferred ?? "eng";
   if (!/^[a-z]{3}$/.test(lang)) throw new Error("Voice needs a three-letter language code, such as --lang eng or --lang hin.");
   const term = query === "*" ? "" : ` ${query}`;
   for await (const { title, info, artist } of files(`filetype:audio incategory:"Lingua Libre pronunciation-${lang}"${term}`, false)) {

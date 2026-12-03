@@ -7,7 +7,13 @@ import { dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
+import { createInterface } from "node:readline/promises";
+import { createAi, type Ai } from "./ai/client.js";
+import type { BuildOptions } from "./build/build.js";
+import { loadConfig, providers, resolveConfig, saveConfig, configPath } from "./ai/config.js";
+import { parseLabel, type LabelSpec } from "./ai/label.js";
 import { policies } from "./license.js";
+import { datasetTypes } from "./types.js";
 
 const hub = "https://huggingface.co";
 const idSchema = z.string().regex(/^[\w][\w.-]*(\/[\w][\w.-]*)?$/);
@@ -168,39 +174,112 @@ function selector(value: string, previous: Record<string, string>) {
   if (!field) throw new InvalidArgumentError("Use field=selector, such as title=h1 or link=a@href.");
   return { ...previous, [field]: spec };
 }
-program.command("build <query>")
-  .description("Build a new dataset with splits, provenance, and a dataset card")
-  .requiredOption("-o, --output <directory>", "New directory for the dataset")
-  .addOption(new Option("-t, --type <type>", "Kind of data").choices(["text", "voice", "audio", "image"]).default("text"))
-  .option("-n, --count <count>", "Examples to build", integer, 100)
-  .option("--from <source>", "Source, repeatable: wikipedia, lingualibre, commons, hf:<dataset>[#config], or a URL to scrape",
-    (value: string, previous: string[]) => [...previous, value], [])
-  .option("--lang <code>", "Language: two letters for Wikipedia, three for voice")
-  .addOption(new Option("--license <policy>", "Licenses to accept (default: open; sources you name are kept and recorded)").choices([...policies]))
-  .option("--select <field=css>", "Scrape a field with a CSS selector, repeatable; add @attr for an attribute", selector, {})
-  .option("--item <css>", "Element that holds one record, used with --select")
-  .option("--follow <css>", "Only crawl links matching this selector, such as .next a")
+const list = (value: string) => value.split(",").map(item => item.trim()).filter(Boolean);
+const label = (value: string, previous: LabelSpec[]) => {
+  const spec = parseLabel(value);
+  if (!spec) throw new InvalidArgumentError("Use name=value|value, or name=instruction.");
+  return [...previous, spec];
+};
+const repeat = (value: string, previous: string[]) => [...previous, value];
+
+/** Options that shape the output, shared by build and make. */
+const withOutput = (command: Command) => command
+  .addOption(new Option("--license <policy>", "Licenses to accept (default: open; sources you name by URL or hf: are kept and recorded)").choices([...policies]))
   .option("--max-pages <count>", "Pages to crawl per URL", integer, 50)
   .option("--min-chars <count>", "Shortest text chunk", integer, 200)
   .option("--max-chars <count>", "Longest text chunk", integer, 2000)
   .option("--sample-rate <hz>", "Audio sample rate", integer, 16_000)
   .option("--clip-seconds <count>", "Longest audio clip", integer, 30)
   .option("--max-bytes <count>", "Largest media file to fetch", integer, 50 * 1024 ** 2)
-  .option("--per-group <count>", "Most examples from one speaker, page, or file", integer)
-  .option("--group-by <column>", "Keep rows sharing this column, such as speaker_id, in one split")
+  .option("--per-group <count>", "Most examples from one speaker, page, repository, or file", integer)
   .option("--max-scan <count>", "Most candidates to examine (default: 20x count, at least 1000)", integer)
   .option("--validation <fraction>", "Share held out for validation", fraction, 0.1)
   .option("--test <fraction>", "Share held out for test", fraction, 0.1)
-  .option("--seed <text>", "Seed for split assignment", "battuta")
-  .action(async (query, options) => {
-    // Loaded on demand so search and download start quickly.
-    const { build } = await import("./build/build.js");
-    // First Ctrl-C saves what exists; a second one quits immediately.
-    const stop = new AbortController();
-    process.once("SIGINT", () => stop.abort());
-    print(await build({ query, ...options }, message => console.error(message), stop.signal));
+  .option("--seed <text>", "Seed for split assignment", "battuta");
+
+async function runBuild(options: BuildOptions, ai?: Ai) {
+  // Loaded on demand so search and download start quickly.
+  const { build } = await import("./build/build.js");
+  if (!ai && (options.labels?.length || options.keep)) ai = await createAi(await loadConfig());
+  // First Ctrl-C saves what exists; a second one quits immediately.
+  const stop = new AbortController();
+  process.once("SIGINT", () => stop.abort());
+  print(await build(options, message => console.error(message), stop.signal, ai));
+}
+
+withOutput(program.command("build <query>")
+  .description("Build a new dataset with labels, splits, provenance, and a dataset card")
+  .requiredOption("-o, --output <directory>", "New directory for the dataset")
+  .addOption(new Option("-t, --type <type>", "Kind of data").choices([...datasetTypes]).default("text"))
+  .option("-n, --count <count>", "Examples to build", integer, 100)
+  .option("--from <source>", 'Source, repeatable: a name from "battuta sources" as name[@variant][:query], hf:<dataset>[#config], or a URL', repeat, [])
+  .option("--lang <code>", "Default language for sources that take one")
+  .option("--classes <names>", "Comma-separated classes: searches each, balances them, and sets the label field", list)
+  .option("--label <name=values>", "AI label, repeatable: sentiment=positive|negative, or summary=one sentence summary", label, [])
+  .option("--keep <condition>", "AI filter: keep only examples that satisfy this")
+  .option("--select <field=css>", "Scrape a field with a CSS selector, repeatable; add @attr for an attribute", selector, {})
+  .option("--item <css>", "Element that holds one record, used with --select")
+  .option("--follow <css>", "Only crawl links matching this selector, such as .next a")
+  .option("--group-by <column>", "Keep rows sharing this column, such as speaker_id, in one split"))
+  .action(async (query, { label: labels, ...options }) => runBuild({ query, labels, ...options }));
+
+withOutput(program.command("make <request>")
+  .description("Describe the dataset you want; your AI plans it and Battuta builds it")
+  .option("-o, --output <directory>", "New directory for the dataset (default: data/built/<name>)")
+  .option("-n, --count <count>", "Examples to build, overriding the plan", integer)
+  .option("--plan", "Show the plan without building")
+  .option("-y, --yes", "Build without asking"))
+  .action(async (request, { plan: planOnly, yes, output, count, ...options }) => {
+    const { makePlan } = await import("./ai/plan.js");
+    const ai = await createAi(await loadConfig());
+    const plan = await makePlan(ai, request);
+    if (count) plan.count = count;
+    if (planOnly) return print(plan);
+    console.error(JSON.stringify(plan, null, 2));
+    if (!yes) {
+      if (!process.stdin.isTTY) throw new Error("Review the plan above, then run again with --yes to build it.");
+      const prompt = createInterface({ input: process.stdin, output: process.stderr });
+      const answer = await prompt.question("Build this? [y/N] ");
+      prompt.close();
+      if (!/^y(es)?$/i.test(answer.trim())) return;
+    }
+    await runBuild({ ...options, query: plan.query, type: plan.type, count: plan.count, from: plan.from, select: {},
+      output: output ?? join("data/built", plan.name), classes: plan.classes ?? undefined, keep: plan.keep ?? undefined,
+      labels: (plan.labels ?? []).map(({ name, values, instruction }) => ({ name, values: values ?? undefined, instruction: instruction ?? undefined })) }, ai);
   });
 
+program.command("sources")
+  .description("List the sources Battuta can build from")
+  .action(async () => {
+    const { sources } = await import("./sources/index.js");
+    print(Object.fromEntries(Object.entries(sources).map(([name, { types, about, license, variant, key }]) =>
+      [name, { types, about, license, ...(variant ? { variant } : {}), ...(key ? { key } : {}) }])));
+  });
+
+const aiCommand = program.command("ai").description("Connect your own AI model");
+aiCommand.command("setup <provider>")
+  .description(`Choose the model to use: ${Object.keys(providers).join(", ")}`)
+  .option("--model <name>", "Model name")
+  .option("--base-url <url>", "Address of any OpenAI-compatible server")
+  .option("--key-env <name>", "Environment variable that holds the key")
+  .action(async (provider, options) => {
+    const config = resolveConfig({ provider, ...options });
+    await saveConfig(config);
+    print({ ...config, savedTo: configPath(), keyFound: config.keyEnv ? Boolean(process.env[config.keyEnv]) : "not needed" });
+  });
+aiCommand.command("test")
+  .description("Send one short request to check the connection")
+  .action(async () => {
+    const ai = await createAi(await loadConfig());
+    await ai.json({ system: "Reply with only JSON.", text: 'Reply with {"ok": true}' }, z.object({ ok: z.literal(true) }));
+    print({ ok: true, model: ai.name });
+  });
+
+try {
+  process.loadEnvFile();
+} catch {
+  // A .env file is optional.
+}
 try {
   await program.parseAsync();
 } catch (error) {

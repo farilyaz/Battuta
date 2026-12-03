@@ -2,11 +2,10 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, unlink, writeFile } from "n
 import { basename, dirname, join, resolve } from "node:path";
 import { RateLimited } from "../http.js";
 import { licenseAllowed, type Policy } from "../license.js";
-import { commons, linguaLibre } from "../sources/commons.js";
-import { huggingface } from "../sources/huggingface.js";
-import { web } from "../sources/web.js";
-import { wikipedia } from "../sources/wikipedia.js";
-import type { Candidate, DatasetType, SourceOptions } from "../types.js";
+import { BadAnswer, type Ai } from "../ai/client.js";
+import { batchSize, labelBatch, type LabelSpec } from "../ai/label.js";
+import { defaultSources, openSource, parseSource } from "../sources/index.js";
+import type { Candidate, DatasetType } from "../types.js";
 import { fetchMedia, imageExtension, requireFfmpeg, toWavClips, wavSeconds } from "./media.js";
 import { assignSplits, chunkText, fingerprint, sha256, type Split } from "./process.js";
 
@@ -14,63 +13,63 @@ export type BuildOptions = {
   query: string; type: DatasetType; count: number; output: string; lang?: string; from: string[];
   license?: Policy; minChars: number; maxChars: number; maxPages: number; follow?: string; item?: string; select: Record<string, string>;
   sampleRate: number; clipSeconds: number; maxBytes: number; perGroup?: number; groupBy?: string; maxScan?: number;
+  classes?: string[]; labels?: LabelSpec[]; keep?: string;
   validation: number; test: number; seed: string;
 };
-type Example = { fields: Record<string, unknown>; candidate: Candidate; file?: string };
+type Example = { fields: Record<string, unknown>; candidate: Candidate; file?: string; labeled?: boolean };
 
 const exists = (path: string) => stat(path).then(() => true, () => false);
 
-function openSources(options: BuildOptions, warn: (message: string) => void): AsyncGenerator<Candidate>[] {
-  const names = options.from.length ? options.from
-    : [{ text: "wikipedia", voice: "lingualibre", audio: "commons", image: "commons" }[options.type]];
-  return names.map(name => {
-    const source: SourceOptions = { query: options.query,
-      lang: options.lang ?? (options.type === "voice" ? "eng" : "en") };
-    if (name.startsWith("hf:")) return huggingface(name.slice(3), options.type !== "text");
-    if (options.type === "text") {
-      if (name === "wikipedia") return wikipedia(source);
-      if (/^https?:\/\//.test(name)) return web({ start: name, maxPages: options.maxPages, follow: options.follow, item: options.item, select: options.select }, warn);
-    }
-    if (options.type === "voice" && name === "lingualibre") return linguaLibre(source);
-    if ((options.type === "audio" || options.type === "image") && name === "commons") return commons(options.type, source);
-    throw new Error(`Source "${name}" does not provide ${options.type} data.`);
-  });
+type Opened = { stream: AsyncGenerator<Candidate>; done: boolean; label?: string };
+
+/** One stream per source, or per source and class. */
+function openAll(options: BuildOptions, policy: Policy, warn: (message: string) => void): Opened[] {
+  const names = options.from.length ? options.from : defaultSources[options.type];
+  const queries: { query: string; label?: string }[] = options.classes?.length
+    ? options.classes.map(label => ({ query: label, label })) : [{ query: options.query }];
+  return queries.flatMap(({ query, label }) => names.map(name => {
+    if (label && /^(https?:|hf:)|:/.test(name)) throw new Error("--classes searches each class by name, so --from cannot hold a URL, dataset, or its own query.");
+    return { label, done: false, stream: openSource(name, { query, lang: options.lang, type: options.type, policy, perGroup: options.perGroup,
+      web: { maxPages: options.maxPages, follow: options.follow, item: options.item, select: options.select }, warn }) };
+  }));
 }
 
 /** Round-robins sources so one large source does not crowd out the others. */
-async function* interleave(sources: AsyncGenerator<Candidate>[], warn: (message: string) => void) {
-  const live = [...sources];
-  while (live.length) {
-    for (const source of [...live]) {
-      let next;
+async function* interleave(streams: Opened[], failed: (error: unknown) => void) {
+  while (streams.some(stream => !stream.done)) {
+    for (const opened of streams) {
+      if (opened.done) continue;
       try {
-        next = await source.next();
+        const next = await opened.stream.next();
+        if (next.done) opened.done = true;
+        else yield { opened, candidate: next.value };
       } catch (error) {
-        // A throttled source ends early; anything else is a real failure.
-        if (!(error instanceof RateLimited)) throw error;
-        warn(error.message);
-        live.splice(live.indexOf(source), 1);
-        continue;
+        opened.done = true;
+        failed(error);
       }
-      if (next.done) live.splice(live.indexOf(source), 1);
-      else yield next.value;
     }
   }
 }
 
 export async function build(options: BuildOptions, warn: (message: string) => void,
-  signal?: AbortSignal) {
+  signal?: AbortSignal, ai?: Ai) {
   if (options.validation < 0 || options.test < 0 || options.validation + options.test >= 1) {
     throw new Error("--validation and --test must be 0 or more and add up to less than 1.");
   }
   if (options.item && !Object.keys(options.select).length) throw new Error("--item needs at least one --select.");
   const destination = resolve(options.output);
   if (await exists(destination)) throw new Error(`${options.output} already exists. Choose a new directory.`);
-  const sources = openSources(options, warn);
   // Articles are long, so without a cap the first few would fill the whole dataset.
-  if (options.type === "text" && (!options.from.length || options.from.includes("wikipedia"))) {
+  const named = (options.from.length ? options.from : defaultSources[options.type]).map(spec => parseSource(spec)?.name ?? "");
+  if (options.type === "text" && named.some(name => name.startsWith("wiki") || name === "gutenberg")) {
     options.perGroup ??= Math.max(1, Math.ceil(options.count / 20));
   }
+  const policy = options.license ?? "open";
+  const labels = options.labels ?? [];
+  const useAi = labels.length > 0 || Boolean(options.keep);
+  if (useAi && !ai) throw new Error("Labels and --keep need an AI model.");
+  const streams = openAll(options, policy, warn);
+  const classQuota = options.classes?.length ? Math.ceil(options.count / options.classes.length) : 0;
   const isAudio = options.type === "voice" || options.type === "audio";
   if (isAudio) await requireFfmpeg();
 
@@ -83,6 +82,9 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
   const perGroup = new Map<string, number>();
   const dropped: Record<string, number> = {};
   const drop = (reason: string) => { dropped[reason] = (dropped[reason] ?? 0) + 1; };
+
+  const inClass = (label: unknown) => examples.reduce((total, example) => total + Number(example.fields.label === label), 0);
+  const full = (candidate: Candidate) => examples.length >= options.count || (classQuota > 0 && inClass(candidate.fields.label) >= classQuota);
 
   const keep = (example: Example, key: string): boolean => {
     if (seen.has(key)) { drop("duplicate"); return false; }
@@ -116,7 +118,7 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
     for (const file of clips) {
       const path = join(pool, file);
       const seconds = wavSeconds(await readFile(path));
-      const kept = usable && examples.length < options.count && (seconds >= 0.1 || (drop("too short"), false)) &&
+      const kept = usable && !full(candidate) && (seconds >= 0.1 || (drop("too short"), false)) &&
         keep({ fields: { ...candidate.fields, seconds }, candidate, file }, file);
       if (!kept) await unlink(path);
     }
@@ -125,21 +127,56 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
   const addText = (candidate: Candidate) => {
     const { text, ...rest } = candidate.fields;
     // Tabular and selector-based rows are kept whole; only prose is chunked.
-    const structured = typeof text !== "string" || Object.keys(options.select).length > 0 || candidate.source.startsWith("https://huggingface.co/");
-    if (structured) { keep({ fields: candidate.fields, candidate }, fingerprint(candidate.fields)); return; }
+    if (candidate.whole || typeof text !== "string") { keep({ fields: candidate.fields, candidate }, fingerprint(candidate.fields)); return; }
     for (const chunk of chunkText(text, options.maxChars)) {
-      if (examples.length >= options.count) return;
+      if (full(candidate)) return;
       if (chunk.length < options.minChars) drop("too short");
       else keep({ fields: { ...rest, text: chunk }, candidate }, fingerprint({ text: chunk }));
     }
   };
 
+  // Asks the model about waiting examples, dropping those it rejects or cannot answer for.
+  const labelWaiting = async (atLeast: number) => {
+    if (!useAi) return;
+    for (;;) {
+      const waiting = examples.filter(example => !example.labeled);
+      if (!waiting.length || waiting.length < atLeast) return;
+      const batch = waiting.slice(0, options.type === "image" ? 1 : batchSize);
+      const image = options.type === "image" ? await readFile(join(pool, batch[0].file!)) : null;
+      const extension = image ? imageExtension(image)! : "jpg";
+      let results: Awaited<ReturnType<typeof labelBatch>>;
+      try {
+        results = await labelBatch(ai!, batch.map(example => example.fields), labels, options.keep, image
+          ? { mime: `image/${extension === "jpg" ? "jpeg" : extension as "png" | "webp"}`, data: image.toString("base64") } : undefined);
+      } catch (error) {
+        if (!(error instanceof BadAnswer)) throw error;
+        warn(`The model gave no usable answer for ${batch.length} examples: ${error.message.slice(0, 200)}`);
+        results = batch.map(() => ({ rejected: "no usable AI answer" }));
+      }
+      for (const [index, example] of batch.entries()) {
+        const result = results[index];
+        if ("labels" in result) {
+          example.labeled = true;
+          for (const [name, value] of Object.entries(result.labels)) example.fields[name in example.fields ? `ai_${name}` : name] = value;
+        } else {
+          drop(result.rejected);
+          examples.splice(examples.indexOf(example), 1);
+          perGroup.set(example.candidate.group, (perGroup.get(example.candidate.group) ?? 1) - 1);
+        }
+      }
+    }
+  };
+
+  const failures: unknown[] = [];
+  let aiFailure: unknown;
   try {
     let scanned = 0;
     let reported = 0;
     const maxScan = options.maxScan ?? Math.max(1000, options.count * 20);
-    const policy = options.license ?? "open";
-    for await (const candidate of interleave(sources, warn)) {
+    for await (const { opened, candidate } of interleave(streams, error => {
+      failures.push(error);
+      warn(error instanceof Error ? error.message : String(error));
+    })) {
       if (signal?.aborted) { warn("Stopping early and saving what was built."); break; }
       if (++scanned > maxScan) { warn(`Stopped after scanning ${maxScan} candidates. Raise --max-scan to look further.`); break; }
       if (options.groupBy) {
@@ -147,19 +184,40 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
         if (value === undefined || value === null) throw new Error(`--group-by column "${options.groupBy}" is missing. Columns: ${Object.keys(candidate.fields).join(", ")}`);
         candidate.group = `${options.groupBy}:${JSON.stringify(value)}`;
       }
+      if (opened.label) {
+        if ("label" in candidate.fields) candidate.fields.source_label = candidate.fields.label;
+        candidate.fields.label = opened.label;
+        if (full(candidate)) {
+          // Settle this class before giving up on it: the model may still reject some.
+          try { await labelWaiting(1); } catch (error) { aiFailure = error; break; }
+          if (full(candidate)) { opened.done = true; continue; }
+        }
+      }
       const recordedOnly = candidate.explicit && !options.license;
       if (!recordedOnly && !licenseAllowed(candidate.license, policy)) { drop("license"); continue; }
       if (candidate.mediaUrl) {
         try { await addMedia(candidate); }
         catch (error) {
-          if (error instanceof RateLimited) { warn(error.message); break; }
+          if (error instanceof RateLimited) { warn(error.message); opened.done = true; failures.push(error); continue; }
           drop("media error");
           warn(`Skipped ${candidate.source}: ${error instanceof Error ? error.message.split("\n")[0] : error}`);
         }
       } else addText(candidate);
+      try {
+        await labelWaiting(examples.length >= options.count ? 1 : batchSize);
+      } catch (error) { aiFailure = error; break; }
       if (examples.length >= options.count) break;
       if (examples.length >= reported + 50) { reported = examples.length; warn(`${reported}/${options.count} examples`); }
     }
+    if (!aiFailure) await labelWaiting(1).catch(error => { aiFailure = error; });
+    if (aiFailure) {
+      // Keep finished work, but never ship rows that skipped the requested labels or filter.
+      const unlabeled = examples.filter(example => !example.labeled);
+      for (const example of unlabeled) { drop("AI unavailable"); examples.splice(examples.indexOf(example), 1); }
+      if (!examples.length) throw aiFailure;
+      warn(`The AI stopped working, so ${unlabeled.length} unlabeled examples were left out: ${aiFailure instanceof Error ? aiFailure.message : aiFailure}`);
+    }
+    if (!examples.length && failures.length) throw failures[0];
     if (!examples.length) throw new Error(`No usable examples found. Dropped: ${JSON.stringify(dropped)}`);
 
     const splitOf = assignSplits(examples.map(example => example.candidate.group), options, options.seed);
@@ -173,10 +231,10 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
       rows[split].push({ ...(file ? { file_name: file } : {}), ...fields,
         // Never overwrite a source column that happens to share a provenance name.
         ...Object.fromEntries(Object.entries({ source: candidate.source, license: candidate.license, attribution: candidate.attribution })
-          .map(([key, value]) => [key in fields ? `_${key}` : key, value])) });
+          .map(([key, value]) => [Object.hasOwn(fields, key) ? `_${key}` : key, value])) });
     }
     await rm(pool, { recursive: true });
-    const media = options.type !== "text";
+    const media = options.type !== "text" && options.type !== "code";
     await mkdir(join(staging, "data"), { recursive: true });
     const filled = (Object.keys(rows) as Split[]).filter(split => rows[split].length);
     for (const split of filled) {
@@ -197,20 +255,31 @@ export async function build(options: BuildOptions, warn: (message: string) => vo
       name: basename(destination), type: options.type, query: options.query, builtAt: new Date().toISOString(),
       options: { ...options, output: undefined }, examples: examples.length,
       splits: Object.fromEntries(filled.map(split => [split, rows[split].length])),
-      groups: perGroup.size, licenses, dropped,
+      groups: new Set(examples.map(example => example.candidate.group)).size, licenses, dropped,
+      ...(useAi ? { ai: { model: ai!.name, calls: ai!.calls(), labels, keep: options.keep } } : {}),
+      labelCounts: countLabels(examples, [options.classes?.length ? "label" : "", ...labels.filter(label => label.values).map(label => label.name)].filter(Boolean)),
     };
     await writeFile(join(staging, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     await writeFile(join(staging, "README.md"), card(manifest, filled, media));
     await rename(staging, destination);
     return { path: destination, ...manifest, options: undefined, preview: rows[filled[0]][0] };
   } finally {
-    for (const source of sources) await source.return(undefined);
+    for (const { stream } of streams) await stream.return(undefined).catch(() => {});
     await rm(staging, { recursive: true, force: true });
   }
 }
 
+/** How many examples carry each value, so an unbalanced dataset is visible at once. */
+function countLabels(examples: Example[], names: string[]) {
+  return Object.fromEntries(names.map(name => [name, examples.reduce<Record<string, number>>((counts, { fields }) => {
+    const value = String(fields[`ai_${name}`] ?? fields[name]);
+    return { ...counts, [value]: (counts[value] ?? 0) + 1 };
+  }, {})]));
+}
+
 type Manifest = { name: string; type: DatasetType; query: string; builtAt: string; examples: number; groups: number;
-  licenses: Record<string, number>; dropped: Record<string, number> };
+  licenses: Record<string, number>; dropped: Record<string, number>; labelCounts: Record<string, Record<string, number>>;
+  ai?: { model: string; labels: LabelSpec[]; keep?: string } };
 
 function card(manifest: Manifest, splits: Split[], media: boolean): string {
   const list = (counts: Record<string, number>) => Object.entries(counts).map(([key, value]) => `- ${key}: ${value}`).join("\n") || "- none";
@@ -227,7 +296,13 @@ ${manifest.examples} ${manifest.type} examples for "${manifest.query}", from ${m
 
 Each row records its source, license, and attribution. Splits never share a source${manifest.type === "voice" ? " speaker" : ""}.
 
-## Licenses
+${Object.entries(manifest.labelCounts).map(([name, counts]) => `## Label: ${name}\n\n${list(counts)}\n\n`).join("")}${manifest.ai ? `## AI annotation
+
+Produced by ${manifest.ai.model}, not checked by a person.
+
+${manifest.ai.labels.map(label => `- ${label.name}: ${label.values ? label.values.join(", ") : label.instruction}`).join("\n")}${manifest.ai.keep ? `\n- Kept only: ${manifest.ai.keep}` : ""}
+
+` : ""}## Licenses
 
 ${list(manifest.licenses)}
 
