@@ -8,3 +8,4 @@ data/*.log
 coverage/
 data/catalog/
 data/downloads/
+data/built/

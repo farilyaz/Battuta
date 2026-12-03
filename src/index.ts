@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Command, InvalidArgumentError } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
+import { policies } from "./license.js";
 
 const hub = "https://huggingface.co";
 const idSchema = z.string().regex(/^[\w][\w.-]*(\/[\w][\w.-]*)?$/);
@@ -139,7 +140,7 @@ function integer(value: string): number {
   return number;
 }
 
-const program = new Command().name("battuta").description("Find and download public datasets");
+const program = new Command().name("battuta").description("Find, download, and build datasets for machine learning");
 program.command("search <query>")
   .description("Search Hugging Face and refresh local results")
   .option("--limit <count>", "Maximum results to fetch, up to 100", integer, 20)
@@ -156,6 +157,49 @@ program.command("download <dataset> <file>")
   .option("--revision <sha>", "Download from a specific commit")
   .option("--max-bytes <count>", "Maximum file size in bytes", integer, 1024 ** 3)
   .action(async (id, file, options) => print(await download(id, file, options)));
+
+function fraction(value: string): number {
+  const number = Number(value);
+  if (!value.trim() || !(number >= 0 && number < 1)) throw new InvalidArgumentError("Enter a number from 0 up to 1.");
+  return number;
+}
+function selector(value: string, previous: Record<string, string>) {
+  const [, field, spec] = /^([\w-]+)=(.+)$/s.exec(value) ?? [];
+  if (!field) throw new InvalidArgumentError("Use field=selector, such as title=h1 or link=a@href.");
+  return { ...previous, [field]: spec };
+}
+program.command("build <query>")
+  .description("Build a new dataset with splits, provenance, and a dataset card")
+  .requiredOption("-o, --output <directory>", "New directory for the dataset")
+  .addOption(new Option("-t, --type <type>", "Kind of data").choices(["text", "voice", "audio", "image"]).default("text"))
+  .option("-n, --count <count>", "Examples to build", integer, 100)
+  .option("--from <source>", "Source, repeatable: wikipedia, lingualibre, commons, hf:<dataset>[#config], or a URL to scrape",
+    (value: string, previous: string[]) => [...previous, value], [])
+  .option("--lang <code>", "Language: two letters for Wikipedia, three for voice")
+  .addOption(new Option("--license <policy>", "Licenses to accept (default: open; sources you name are kept and recorded)").choices([...policies]))
+  .option("--select <field=css>", "Scrape a field with a CSS selector, repeatable; add @attr for an attribute", selector, {})
+  .option("--item <css>", "Element that holds one record, used with --select")
+  .option("--follow <css>", "Only crawl links matching this selector, such as .next a")
+  .option("--max-pages <count>", "Pages to crawl per URL", integer, 50)
+  .option("--min-chars <count>", "Shortest text chunk", integer, 200)
+  .option("--max-chars <count>", "Longest text chunk", integer, 2000)
+  .option("--sample-rate <hz>", "Audio sample rate", integer, 16_000)
+  .option("--clip-seconds <count>", "Longest audio clip", integer, 30)
+  .option("--max-bytes <count>", "Largest media file to fetch", integer, 50 * 1024 ** 2)
+  .option("--per-group <count>", "Most examples from one speaker, page, or file", integer)
+  .option("--group-by <column>", "Keep rows sharing this column, such as speaker_id, in one split")
+  .option("--max-scan <count>", "Most candidates to examine (default: 20x count, at least 1000)", integer)
+  .option("--validation <fraction>", "Share held out for validation", fraction, 0.1)
+  .option("--test <fraction>", "Share held out for test", fraction, 0.1)
+  .option("--seed <text>", "Seed for split assignment", "battuta")
+  .action(async (query, options) => {
+    // Loaded on demand so search and download start quickly.
+    const { build } = await import("./build/build.js");
+    // First Ctrl-C saves what exists; a second one quits immediately.
+    const stop = new AbortController();
+    process.once("SIGINT", () => stop.abort());
+    print(await build({ query, ...options }, message => console.error(message), stop.signal));
+  });
 
 try {
   await program.parseAsync();
